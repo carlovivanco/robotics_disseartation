@@ -327,27 +327,41 @@ class IKSolver:
 
         return self.q_des
     
-def inverse_kinematics(robot, sim, target_pos, target_quat, eef_name=None):
+def inverse_kinematics(robot, sim, target_pos, target_quat, eef_name=None, iters=300, damping=1e-2, tol=1e-4):
     """
-    Computes joint positions for the robot to reach the desired end-effector pose.
+    Computes joint positions for the robot to reach the desired end-effector pose
+    (damped least squares on a scratch copy of the sim state, so the sim is left untouched).
     Args:
         robot: robosuite robot instance (e.g., self.robots[0])
         sim: mujoco simulation instance (e.g., self.sim)
         target_pos: desired end-effector position (xyz)
         target_quat: desired end-effector orientation (xyzw)
-        eef_name: name of the end-effector site (optional)
+        eef_name: name of the end-effector site (optional, defaults to the robot's right eef site)
     Returns:
-        np.ndarray: joint positions
+        np.ndarray: arm joint positions
     """
-    if eef_name is None:
-        if hasattr(robot, "eef_site_name"):
-            eef_name = robot.eef_site_name
-        else:
-            # Default for Panda/Franka in robosuite
-            eef_name = "gripper0_eef"
-    # Get current joint positions
-    qpos = sim.data.qpos[robot.joint_indexes].copy()
-    # Use a simple iterative IK (or use your IKSolver class if you prefer)
-    # Here, we assume you have a function or class that can do this.
-    # For demonstration, we'll just return the current qpos (replace with real IK!)
-    return qpos  # Replace with actual IK solution!
+    model = sim.model._model
+    data = mujoco.MjData(model)
+    data.qpos[:] = sim.data.qpos
+    site = model.site(eef_name).id if eef_name else robot.eef_site_id["right"]
+    qpos_idx, dof_idx = robot._ref_joint_pos_indexes, robot._ref_joint_vel_indexes
+    target_mat = T.quat2mat(np.asarray(target_quat))
+    lo, hi = model.jnt_range[[model.dof_jntid[d] for d in dof_idx]].T
+    jacp, jacr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
+    for _ in range(iters):
+        mujoco.mj_kinematics(model, data)
+        mujoco.mj_comPos(model, data)
+        pos_err = np.asarray(target_pos) - data.site_xpos[site]
+        cur_mat = data.site_xmat[site].reshape(3, 3)
+        rot_err = 0.5 * sum(np.cross(cur_mat[:, k], target_mat[:, k]) for k in range(3))
+        err = np.concatenate([pos_err, rot_err])
+        if np.linalg.norm(pos_err) < tol and np.linalg.norm(rot_err) < 1e-3:
+            break
+        mujoco.mj_jacSite(model, data, jacp, jacr, site)
+        J = np.vstack([jacp[:, dof_idx], jacr[:, dof_idx]])
+        dq = J.T @ np.linalg.solve(J @ J.T + damping**2 * np.eye(6), err)
+        data.qpos[qpos_idx] = np.clip(data.qpos[qpos_idx] + dq, lo, hi)
+    else:
+        import warnings
+        warnings.warn(f"inverse_kinematics did not converge: pos_err={np.linalg.norm(pos_err):.4f} m")
+    return data.qpos[qpos_idx].copy()

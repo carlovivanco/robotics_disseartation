@@ -1,6 +1,8 @@
 import random
+import xml.etree.ElementTree as ET
 from collections import OrderedDict
 
+import mujoco
 import numpy as np
 
 import robosuite.utils.transform_utils as T
@@ -11,6 +13,15 @@ from robosuite.models.tasks import ManipulationTask
 from robosuite.utils.observables import Observable, sensor
 from robosuite.utils.placement_samplers import SequentialCompositeSampler, UniformRandomSampler
 from robosuite.utils.ik_utils import inverse_kinematics
+
+# Initial grasp yaw (rad about world z). 0 left Panda joint 7 at +2.46 of +-2.90, so a clockwise turn had only 0.47 rad of wrist travel;
+# the handle is a square box, so multiples of pi/2 keep the pads on its faces.
+# Hinge friction (N m). Measured wrist->bolt transfer in stage 1: 0.43 at 0.05, 0.90 at 0.02, 1.04 at 0.005; the grip only carries ~0.1 N m.
+# LIMITATION (state it in the thesis): the bolt is modelled as PRE-LOOSENED. A real M5 8.8 bolt needs ~5-7 N m to tighten/loosen
+# (Fractory 7.0, Beckhoff 5.2), 10x+ more than a Franka Hand pinch can transmit (~0.5 N m, 70 N continuous, mu~1, ~10 mm handle),
+# and the sim gripper is weaker still (20 N/finger -> ~0.1 N m). 0.01 N m only stands for the running torque of a loose, lubricated thread.
+ROT_FRICTION = 0.01
+GRASP_YAW = np.pi / 2  # joint 7 starts at ~+1.0, where the demos start (0.79 +- 0.02, up to 2.0 when turning), leaving ~1.9 rad of clockwise travel
 
 class BoltScrewdrivingDisassembly(ManipulationEnv):
     """
@@ -169,6 +180,7 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
         reward_scale=1.0,
         reward_shaping=False,
         placement_initializer=None,
+        bolt_xy_range=0.0,
         single_object_mode=0,
         nut_type=None,
         has_renderer=False,
@@ -190,9 +202,15 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
         renderer="mjviewer",
         renderer_config=None,
         initial_grasp=False, 
+        init_mode="fixed",
+        init_probs=(0.25, 0.25, 0.25, 0.25),
     ):
         # task settings
         self.initial_grasp = initial_grasp  # <-- ADD THIS LINE
+        # init_mode="mixed" samples a start stage each reset (probabilities init_probs):
+        # 0 free start, 1 bolt grasped, 2 grasped + partly unscrewed, 3 grasped + fully unscrewed
+        assert init_mode in ("fixed", "mixed") and len(init_probs) == 4 and abs(sum(init_probs) - 1) < 1e-6
+        self.init_mode, self.init_probs, self.init_stage = init_mode, init_probs, int(initial_grasp)
         self.single_object_mode = single_object_mode
         self.nut_to_id = {"m5": 0}
         self.nut_id_to_sensors = {}  # Maps nut id to sensor names for that nut
@@ -217,6 +235,8 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
 
         # object placement initializer
         self.placement_initializer = placement_initializer
+        self.bolt_xy_range = bolt_xy_range  # half-width (m) of the uniform xy shift of the bolt + its hole, drawn at every reset
+        self.bolt_offset = np.zeros(2)
 
         super().__init__(
             robots=robots,
@@ -264,13 +284,12 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
         Returns:
             float: reward value
         """
-        # Check success and update objects_on_pegs
-        self._check_success()
-
-        # Reward: 1 per nut that is NOT on its peg
-        #print(f"Objects on pegs: {self.objects_on_pegs}")
-        reward = np.sum(1 - self.objects_on_pegs)
-        #print(reward)
+        # Success bonus: +1 per step once the bolt is fully unscrewed (0.012 m up, one turn) and has stayed there
+        # for 20 steps. A flat bonus for merely leaving the peg let the policy flick the bolt up and collect it.
+        slide, rotate = (self.sim.data.get_joint_qpos(j) for j in self.nuts[0].joints[:2])
+        self._hold_steps = self._hold_steps + 1 if (slide >= 0.012 and rotate <= -2 * np.pi) else 0
+        self._check_success()  # also refreshes objects_on_pegs
+        reward = 1.0 if self._hold_steps >= 20 else 0.0
         # Add shaped reward if enabled
         if self.reward_shaping:
             staged_rewards = self.staged_rewards()
@@ -296,15 +315,14 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
         lift_mult = 0.5
         move_away_mult = 0.7
 
-        # Consider only nuts still on their pegs (those not yet removed)
+        # Every nut gets shaped reward (single-nut task)
         active_nuts = []
         for i, nut in enumerate(self.nuts):
-            if not self.objects_on_pegs[i]:
-                continue
-            active_nuts.append(nut)
+            active_nuts.append(nut)  # keep shaping after the bolt leaves the peg
 
         # REACHING
         r_reach = 0.0
+        near_handle = False
         if active_nuts:
             dists = [
                 self._gripper_to_target(
@@ -316,6 +334,7 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
                 for nut in active_nuts
             ]
             r_reach = (1 - np.tanh(5.0 * min(dists))) * reach_mult
+            near_handle = min(dists) < 0.03
 
         # GRASPING
         r_grasp = 0.0
@@ -341,13 +360,14 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
         # Optionally, add shaped reward
         self.r_screw = 0.0
 
-        if active_nuts and r_grasp> 0.3:
-            slide = self.sim.data.get_joint_qpos(self.nuts[0].joints[1])
-            rotate = self.sim.data.get_joint_qpos(self.nuts[0].joints[0])
+        # Not gated on the grasp: with the thread the progress persists after a release, so re-grasping costs nothing
+        if active_nuts:
+            slide = self.sim.data.get_joint_qpos(self.nuts[0].joints[0])  # M5Bolt_screw_slide (m)
+            rotate = self.sim.data.get_joint_qpos(self.nuts[0].joints[1])  # M5Bolt_screw_rotate (rad)
             # For unscrewing, reward positive slide (bolt moves up)
             slide_reward = np.clip(slide / abs(slide_threshold), 0, 1)
             # Optionally, reward for rotating in the correct direction (could be negative or positive depending on thread)
-            correct_dir = 1  # or -1 for left-hand thread
+            correct_dir = -1  # unscrewing = clockwise (negative hinge angle), matches the recorded demos
             rotate_reward = np.clip(correct_dir * rotate / rotate_threshold, 0, 1)
             self.r_screw += 0.5 * slide_reward + 0.5 * rotate_reward
 
@@ -367,7 +387,14 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
                     r_moves[i] = self.r_screw + np.tanh(10.0 * dist) * (move_away_mult - lift_mult)
             r_move_away = np.max(r_moves) if len(r_moves) > 0 else 0.0
 
-        return r_reach, r_grasp, self.r_screw, r_move_away
+        # CLOSE: next to the handle, reward a closed gripper (handle is ~0.01 m wide) and penalise an open one
+        r_close = 0.0
+        if near_handle:
+            finger_q = self.sim.data.qpos[self.robots[0]._ref_gripper_joint_pos_indexes["right"]]
+            width = finger_q[0] - finger_q[1]  # 0.08 open, 0 closed
+            r_close = 0.1 * np.clip(1 - (width - 0.01) / 0.07, 0, 1) - (0.05 if width > 0.03 else 0.0)
+
+        return r_reach, r_grasp, self.r_screw, r_move_away, r_close
 
     def off_peg(self, obj_pos, peg_id):
         peg_pos = np.array(self.sim.data.body_xpos[self.peg1_body_id])
@@ -436,12 +463,24 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
                 # This is assumed to be a flat sampler, so we just add all nuts to this sampler
                 self.placement_initializer.add_objects(nut)
 
+        # Move the bolt together with its hole: the hole is part of the arena and the bolt starts inside it. hard_reset rebuilds the
+        # model on every reset, so this draws a new location per episode.
+        self.bolt_offset = np.random.uniform(-self.bolt_xy_range, self.bolt_xy_range, 2) if self.bolt_xy_range else np.zeros(2)
+        if self.bolt_xy_range:
+            for body in [mujoco_arena.peg1_body] + [nut.get_obj() for nut in self.nuts]:
+                x, y, z = (float(v) for v in body.get("pos").split())
+                body.set("pos", f"{x + self.bolt_offset[0]:.5f} {y + self.bolt_offset[1]:.5f} {z:.5f}")
+
         # task includes arena, robot, and objects of interest
         self.model = ManipulationTask(
             mujoco_arena=mujoco_arena,
             mujoco_robots=[robot.robot_model for robot in self.robots],
             mujoco_objects=self.nuts,
         )
+        # Thread: slide = -0.012 m per turn of the hinge (clockwise = unscrew), same pitch as the stage init and success test
+        for nut in self.nuts:
+            self.model.equality.append(ET.Element(
+                "joint", joint1=nut.joints[0], joint2=nut.joints[1], polycoef=f"0 {-0.012 / (2 * np.pi):.8f} 0 0 0"))
 
     def _setup_references(self):
         """
@@ -467,6 +506,7 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
 
         # keep track of which objects are on their corresponding pegs
         self.objects_on_pegs = np.ones(len(self.nuts))
+        self._hold_steps = 0
         #print(self.objects_on_pegs)
 
     def _setup_observables(self):
@@ -569,27 +609,62 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
 
         return sensors, names
 
+    def reset(self):
+        obs = super().reset()
+        if self.init_stage >= 1:
+            # the grasp built in _reset_internal is lost for the first few control steps, so let it settle here
+            hold = np.zeros(self.action_dim)
+            hold[-1] = 1.0  # +1 closes the gripper
+            for _ in range(15):
+                obs, _, _, _ = self.step(hold)
+            self.timestep, self._hold_steps = 0, 0
+        return obs
+
     def _reset_internal(self):
         """
         Resets simulation internal configurations.
         """
         super()._reset_internal()
 
-        # Place the nut(s) assembled on the peg(s) at reset
-        for i, nut in enumerate(self.nuts):
-            peg_body_id = self.peg1_body_id
-            peg_pos = self.sim.model.body_pos[peg_body_id].copy()  # shape (3,)
-            peg_quat = self.sim.model.body_quat[peg_body_id].copy()
-            # Set nut at peg's (x, y), but on the table surface (z = table height + offset)
-            nut_height = 0.0236  # Adjust this value to match your nut's height
-            table_z = self.table_offset[2] + (self.table_full_size[2] / 2) + (nut_height)
-            nut_pos = np.array([peg_pos[0], peg_pos[1], table_z])
-            if self.r_screw > 0.9:
-                self.sim.data.set_joint_qpos(nut.joints[0], np.concatenate([nut_pos, peg_quat]))
-            else:
-                self.sim.data.set_joint_qpos(nut.joints[0], 0.0)  # slide
-                self.sim.data.set_joint_qpos(nut.joints[1], 0.0)  # rotate
-        if self.initial_grasp:
+        # Nothing in the XML holds the bolt on its thread, so a raised bolt slips out of the fingers and falls.
+        # Friction on the slide dof (N) stands in for the thread: it holds the bolt's weight, grip forces still move it.
+        for nut in self.nuts:
+            self.sim.model._model.dof_frictionloss[self.sim.model.get_joint_qvel_addr(nut.joints[0])] = 1.0
+            # the hinge spun freely when bumped (>100 rad/episode) with no friction; see ROT_FRICTION
+            self.sim.model._model.dof_frictionloss[self.sim.model.get_joint_qvel_addr(nut.joints[1])] = ROT_FRICTION
+            # slide is coupled to the hinge by the thread equality (_load_model); the 3 cm limit (2.5 turns) ends the thread
+            jid = self.sim.model.joint_name2id(nut.joints[0])
+            self.sim.model._model.jnt_limited[jid] = 1
+            self.sim.model._model.jnt_range[jid] = [0.0, 0.03]
+            self.sim.model._model.jnt_solref[jid] = [0.004, 1.0]  # stiff: the default 0.02 let the arm drag the bolt 20 cm past the limit
+            self.sim.model._model.jnt_solimp[jid] = [0.99, 0.999, 0.001, 0.5, 2.0]
+            # The 1 g bolt's hinge inertia (~2e-8) made MuJoCo's equality softness (scaled by dof invweight) huge: the thread
+            # was ignored. 3e-4 kg m^2 armature keeps the slide close to the thread (1e-3 was verified within 5%; re-check); invweights must be recomputed after.
+            self.sim.model._model.dof_armature[self.sim.model.get_joint_qvel_addr(nut.joints[1])] = 3e-4
+        m, d = self.sim.model._model, self.sim.data._data
+        m.eq_solref[:] = [0.01, 1.0]
+        m.eq_solimp[:] = [0.99, 0.999, 0.001, 0.5, 2.0]
+        qpos, qvel = d.qpos.copy(), d.qvel.copy()
+        mujoco.mj_setConst(m, d)
+        d.qpos[:], d.qvel[:] = qpos, qvel
+        mujoco.mj_forward(m, d)
+
+        # Pick the start stage (see __init__) and put the bolt joints in it
+        stage = int(self.initial_grasp)
+        if self.init_mode == "mixed":
+            stage = int(np.random.choice(4, p=self.init_probs))
+        self.init_stage = stage
+        self.r_screw = 0.0
+        self._hold_steps = 0
+        nut_q = []  # (slide m, rotate rad) per nut
+        for nut in self.nuts:
+            slide = {2: np.random.uniform(0.004, 0.010), 3: np.random.uniform(0.012, 0.025)}.get(stage, 0.0)
+            # 0.012 m <-> one turn, same ratio staged_rewards uses
+            nut_q.append((slide, -slide / 0.012 * 2 * np.pi))
+            self.sim.data.set_joint_qpos(nut.joints[0], nut_q[-1][0])
+            self.sim.data.set_joint_qpos(nut.joints[1], nut_q[-1][1])
+        self.sim.forward()  # handle site must reflect the new joint values before the IK grasp below
+        if stage >= 1:
             for nut in self.nuts:
                 # 1. Get the actual current bolt position and orientation after placement
                 current_bolt_pos = self.sim.data.body_xpos[self.obj_body_id[nut.name]]
@@ -606,7 +681,7 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
                 #rotation_angle = np.pi / 2           # 90 degrees in radians
                 #rotation_vector = rotation_axis * rotation_angle
                 #grasp_quat = T.axisangle2quat(rotation_vector)
-                grasp_quat = np.array([1, 0, 0, 0])
+                grasp_quat = T.quat_multiply(T.axisangle2quat([0, 0, GRASP_YAW]), np.array([1.0, 0, 0, 0]))  # yaw about world z, see GRASP_YAW
 
                 # 3. Use IK to get joint positions for this pose
                 desired_joint_pos = inverse_kinematics(self.robots[0], self.sim, eef_target_pos, grasp_quat)
@@ -618,16 +693,26 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
                 self.robots[0].set_robot_joint_positions(desired_joint_pos)
                 self.sim.forward()
                 
-                # 4. Close the gripper
-                
-                gripper_close_value = -1.0  # Assuming 0.00 is closed for the default gripper
-                gripper_actuator_indices = self.robots[0]._ref_joint_gripper_actuator_indexes["right"]
-                # Set both actuators to the close value (for Panda gripper)
-                self.sim.data.ctrl[gripper_actuator_indices] = [gripper_close_value, gripper_close_value]
-
-                # 5. Advance the simulation a few steps to allow physics to settle and gripper to firmly grasp
-                for _ in range(200):  # Simulate for 200 steps
+                # 4. Close the fingers. Actuator ranges are [0, .04] and [-.04, 0], so closed is 0 on both
+                #    (the old [-1, -1] command opened the second finger). The raw sim.step calls below run
+                #    without the arm controller, so the arm is held at the IK pose or it sags under gravity.
+                robot = self.robots[0]
+                self.sim.data.ctrl[robot._ref_joint_gripper_actuator_indexes["right"]] = [0.0, 0.0]
+                for k in range(100):
+                    self.sim.data.qpos[robot._ref_joint_pos_indexes] = desired_joint_pos
+                    self.sim.data.qvel[robot._ref_joint_vel_indexes] = 0.0
+                    if k < 70:  # nothing holds the bolt up while the fingers close, so pin it, then let the grip carry it
+                        for n, (sl, ro) in zip(self.nuts, nut_q):
+                            self.sim.data.set_joint_qpos(n.joints[0], sl)
+                            self.sim.data.set_joint_qpos(n.joints[1], ro)
+                            self.sim.data.qvel[self.sim.model.get_joint_qvel_addr(n.joints[0])] = 0.0
+                            self.sim.data.qvel[self.sim.model.get_joint_qvel_addr(n.joints[1])] = 0.0
                     self.sim.step()
+
+                # 5. Point the controller goal at the grasp pose, otherwise the first step drags the arm back
+                robot.part_controllers["right"].update_initial_joints(desired_joint_pos)  # nullspace holds the IK posture
+                robot.composite_controller.update_state()
+                robot.composite_controller.reset()
 
         # Move objects out of the scene depending on the mode
         nut_names = {nut.name for nut in self.nuts}
@@ -653,9 +738,9 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
 
     def _check_success(self):
         """
-        Check if all nuts have been successfully REMOVED from their corresponding pegs.
+        Refresh objects_on_pegs and report success.
         Returns:
-            bool: True if all nuts are REMOVED from pegs
+            bool: True once the bolt has been fully unscrewed and held for 20 steps (set in reward())
         """
         for i, nut in enumerate(self.nuts):
             obj_str = nut.name
@@ -664,7 +749,7 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
             #print(f"Nut {obj_str} on peg: {self.objects_on_pegs[i]}")
         
 
-        return np.sum(self.objects_on_pegs) == 0  # all objects OFF pegs
+        return self._hold_steps >= 20  # bolt fully unscrewed and held, see reward()
 
     def visualize(self, vis_settings):
         """
