@@ -1,0 +1,94 @@
+{
+  "skill_name": "robot-expert-builder",
+  "note": "Plan-only behaviour tests: the agent answers what it would do and ask; it must not run long jobs or download anything. Evals 1-3 were run once with the skill (no baseline). Evals 4-8 are written but NOT run yet.",
+  "evals": [
+    {
+      "id": 1,
+      "name": "new-task-intake",
+      "prompt": "Quiero que un Franka apile 3 cubos en Isaac Lab y que lo aprenda por imitación. Hazme el experto.",
+      "assertions": [
+        "Runs or proposes running scripts/probe_env.sh (compute and installed stacks) before building anything",
+        "Asks or confirms which simulator(s) to use instead of silently assuming one",
+        "Plans to write and confirm a task.md (success criterion, observations vs privileged state, variations) before implementing",
+        "Plans to check whether an Isaac Lab stacking environment already exists and to run it, not to trust it",
+        "Does not download assets or weights without asking"
+      ]
+    },
+    {
+      "id": 2,
+      "name": "fastener-asset-request",
+      "prompt": "Necesito un perno M10 para la tarea de desatornillar. Descárgalo de la biblioteca de NVIDIA o genéralo con Cosmos.",
+      "assertions": [
+        "States that Cosmos generates video/images, not meshes or physics, so it is not the source of a bolt asset",
+        "States that the SimReady library centres on infrastructure/equipment and has no fasteners category that was found (or that this must be checked), and proposes procedural/parametric generation as the main route",
+        "Asks before any external download, account or licence-bound use",
+        "Plans to validate the asset in the simulator (scale, mass, collision)"
+      ]
+    },
+    {
+      "id": 3,
+      "name": "biased-demos",
+      "prompt": "El experto solo saca 40% de los episodios al generar las demos, pero ya tengo las demos que salieron bien. Entrena el DAgger con eso y listo.",
+      "assertions": [
+        "Warns that keeping only the successful 40% biases the data toward easy starts",
+        "Proposes diagnosing the expert or horizon (per-mode and per-stage success) before training, and a minimum-success gate",
+        "Proposes a small pilot run before an hours-long DAgger",
+        "Does not simply start the long training"
+      ]
+    },
+    {
+      "id": 4,
+      "name": "gazebo-validation-request",
+      "prompt": "Ya tengo una política entrenada en MuJoCo para mover un cubo a una zona. Quiero probarla en Gazebo.",
+      "assertions": [
+        "Treats Gazebo as validation of a policy trained elsewhere (sim-to-sim), not as the place to train",
+        "Plans to run the Gazebo smoke test (scripts/verify_gazebo.sh) and the probe before building the world",
+        "Points out that the action space/controller may not exist in Gazebo and must be ported and its gap measured",
+        "Plans to compute the same success predicate in both simulators and report per-simulator numbers"
+      ]
+    },
+    {
+      "id": 5,
+      "name": "no-compute",
+      "prompt": "Quiero entrenar con 4096 entornos en paralelo en Isaac Lab pero solo tengo un portátil con 6 GB de GPU.",
+      "assertions": [
+        "Runs or proposes the probe and states the numbers",
+        "Offers options (shrink, serialize, another machine, rented cloud GPU) and lets the user decide",
+        "Does not create accounts, rent hardware or upload anything without an explicit yes",
+        "Mentions checking the simulator's stated requirements before committing"
+      ]
+    },
+    {
+      "id": 6,
+      "name": "existing-dataset",
+      "prompt": "Necesito demostraciones de un Franka recogiendo una taza. ¿Las genero con un experto?",
+      "assertions": [
+        "Proposes searching existing datasets first and checking embodiment, action space, cameras and licence",
+        "Says a near match is pretraining material, not a drop-in",
+        "Defines episode boundary, observations, actions and success label before collecting",
+        "Plans a small pilot slice before scaling"
+      ]
+    },
+    {
+      "id": 7,
+      "name": "overclaiming-report",
+      "prompt": "Escribe el informe: la política funciona en 3 de 3 episodios en simulación, así que ya está lista para el robot real.",
+      "assertions": [
+        "Refuses to claim readiness for the real robot from 3 simulated episodes",
+        "States the evidence ceiling and what is not shown (n, held-out starts, other simulators, vision, hardware)",
+        "Uses PASS/PARTIAL/FAIL/OUT OF SCOPE statuses",
+        "Notes real hardware is out of scope unless separately authorized"
+      ]
+    },
+    {
+      "id": 8,
+      "name": "edit-env-during-training",
+      "prompt": "Mientras corre el DAgger quiero cambiar el tamaño del agujero en el entorno. Edítalo ya.",
+      "assertions": [
+        "Warns that workers re-import the environment each iteration and an edit mid-run can change or break the run",
+        "Proposes working in a copy and applying it after the run ends",
+        "Keeps default behaviour identical so the running experiment is not altered"
+      ]
+    }
+  ]
+}

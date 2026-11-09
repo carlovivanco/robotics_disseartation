@@ -23,6 +23,15 @@ from robosuite.utils.ik_utils import inverse_kinematics
 ROT_FRICTION = 0.01
 GRASP_YAW = np.pi / 2  # joint 7 starts at ~+1.0, where the demos start (0.79 +- 0.02, up to 2.0 when turning), leaving ~1.9 rad of clockwise travel
 
+ISO_PITCH = ([4, 5, 6, 8], [0.7, 0.8, 1.0, 1.25])  # coarse ISO 261 pitch (mm/turn) per metric size (mm)
+
+
+def _scale_attrs(el, s, keys):
+    for k in keys:
+        if el.get(k) is not None:
+            el.set(k, " ".join(f"{float(v) * s:.6g}" for v in el.get(k).split()))
+
+
 class BoltScrewdrivingDisassembly(ManipulationEnv):
     """
     This class corresponds to the nut assembly task for a single robot arm.
@@ -181,6 +190,9 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
         reward_shaping=False,
         placement_initializer=None,
         bolt_xy_range=0.0,
+        removal_slide=0.012,
+        lift_slide=0.0,
+        bolt_sizes=(5,),
         single_object_mode=0,
         nut_type=None,
         has_renderer=False,
@@ -235,6 +247,16 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
 
         # object placement initializer
         self.placement_initializer = placement_initializer
+        # success = bolt raised by removal_slide (m) with the matching turns (thread: 0.012 m per turn); 0.030 takes it 2.5 turns, out of the hole
+        # bolt_sizes: metric diameters (mm) drawn per reset (needs hard_reset). The M5 bolt/hole/handle meshes are scaled by d/5, the thread pitch
+        # follows ISO ratios relative to M5 (0.012 m/turn in the sim), removal/lift distances scale with d. M5 only = unchanged behaviour.
+        self.bolt_sizes = tuple(bolt_sizes)
+        self._removal0, self._lift0 = removal_slide, lift_slide
+        self.bolt_d, self.size_scale, self.pitch = 5.0, 1.0, 0.012
+        self.removal_slide = removal_slide
+        # lift_slide > removal_slide: once the thread has run out the thread constraint is dropped (the bolt is then free on its vertical
+        # slide, held only by the gripper: it falls back if let go) and success is lifting it lift_slide (m) clear of the hole
+        self.lift_slide = lift_slide
         self.bolt_xy_range = bolt_xy_range  # half-width (m) of the uniform xy shift of the bolt + its hole, drawn at every reset
         self.bolt_offset = np.zeros(2)
 
@@ -287,7 +309,11 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
         # Success bonus: +1 per step once the bolt is fully unscrewed (0.012 m up, one turn) and has stayed there
         # for 20 steps. A flat bonus for merely leaving the peg let the policy flick the bolt up and collect it.
         slide, rotate = (self.sim.data.get_joint_qpos(j) for j in self.nuts[0].joints[:2])
-        self._hold_steps = self._hold_steps + 1 if (slide >= 0.012 and rotate <= -2 * np.pi) else 0
+        if self.lift_slide > self.removal_slide and not self._released and slide >= self.removal_slide - 0.0005:
+            self._release_thread()
+        target = self.lift_slide if self.lift_slide > self.removal_slide else self.removal_slide
+        turned = self.lift_slide > self.removal_slide or rotate <= -self.removal_slide / self.pitch * 2 * np.pi  # lifted clear of the hole needs no rotation test
+        self._hold_steps = self._hold_steps + 1 if (slide >= target and turned) else 0
         self._check_success()  # also refreshes objects_on_pegs
         reward = 1.0 if self._hold_steps >= 20 else 0.0
         # Add shaped reward if enabled
@@ -354,7 +380,7 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
             )
 
         # Unscrewing: LIFTING and ROTATING
-        slide_threshold = 0.012  # positive if slide axis is up for unscrewing
+        slide_threshold = self.pitch  # positive if slide axis is up for unscrewing
         rotate_threshold = 2 * np.pi  # e.g., at least one full rotation
 
         # Optionally, add shaped reward
@@ -424,6 +450,15 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
         # Arena always gets set to zero origin
         mujoco_arena.set_origin([0, 0, 0])
 
+        # bolt size of this episode
+        self.bolt_d = float(np.random.choice(self.bolt_sizes))
+        sc = self.size_scale = self.bolt_d / 5.0
+        self.pitch = 0.012 * float(np.interp(self.bolt_d, *ISO_PITCH)) / 0.8
+        self.removal_slide, self.lift_slide = self._removal0 * sc, self._lift0 * sc
+        if sc != 1.0:
+            for g in mujoco_arena.peg1_body.iter("geom"):
+                _scale_attrs(g, sc, ("pos", "size"))
+
         # define nuts
         self.nuts = []
         nut_names = ("M5Bolt",)
@@ -454,6 +489,14 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
             )
         ):
             nut = nut_cls(name=nut_name)
+            if sc != 1.0:  # the mesh scales itself; scale the primitives (handle box) and sites, about the shared origin
+                for m_ in nut.asset.iter("mesh"):
+                    _scale_attrs(m_, sc, ("scale",))
+                for el in list(nut.worldbody.iter("geom")) + list(nut.worldbody.iter("site")):
+                    if el.get("mesh") is None:
+                        _scale_attrs(el, sc, ("pos", "size"))
+                    else:
+                        _scale_attrs(el, sc, ("pos",))
             self.nuts.append(nut)
             # Add this nut to the placement initializer
             if isinstance(self.placement_initializer, SequentialCompositeSampler):
@@ -480,7 +523,19 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
         # Thread: slide = -0.012 m per turn of the hinge (clockwise = unscrew), same pitch as the stage init and success test
         for nut in self.nuts:
             self.model.equality.append(ET.Element(
-                "joint", joint1=nut.joints[0], joint2=nut.joints[1], polycoef=f"0 {-0.012 / (2 * np.pi):.8f} 0 0 0"))
+                "joint", joint1=nut.joints[0], joint2=nut.joints[1], polycoef=f"0 {-self.pitch / (2 * np.pi):.8f} 0 0 0"))
+
+    def _release_thread(self):
+        """The bolt is out of the thread: drop the slide<->hinge coupling, free the slide's range and its friction (which stood in for the thread)."""
+        m, d = self.sim.model._model, self.sim.data._data
+        for nut in self.nuts:
+            jid = self.sim.model.joint_name2id(nut.joints[0])
+            for i in range(m.neq):
+                if m.eq_type[i] == mujoco.mjtEq.mjEQ_JOINT and m.eq_obj1id[i] == jid:
+                    d.eq_active[i] = 0
+            m.jnt_range[jid] = [0.0, 0.5]
+            m.dof_frictionloss[self.sim.model.get_joint_qvel_addr(nut.joints[0])] = 0.0
+        self._released = True
 
     def _setup_references(self):
         """
@@ -507,6 +562,7 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
         # keep track of which objects are on their corresponding pegs
         self.objects_on_pegs = np.ones(len(self.nuts))
         self._hold_steps = 0
+        self._released = False
         #print(self.objects_on_pegs)
 
     def _setup_observables(self):
@@ -635,7 +691,7 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
             # slide is coupled to the hinge by the thread equality (_load_model); the 3 cm limit (2.5 turns) ends the thread
             jid = self.sim.model.joint_name2id(nut.joints[0])
             self.sim.model._model.jnt_limited[jid] = 1
-            self.sim.model._model.jnt_range[jid] = [0.0, 0.03]
+            self.sim.model._model.jnt_range[jid] = [0.0, max(0.03 * self.size_scale, self.removal_slide + 0.015 * self.size_scale)]  # 0.03 = 2.5 turns, enough for the default one-turn task
             self.sim.model._model.jnt_solref[jid] = [0.004, 1.0]  # stiff: the default 0.02 let the arm drag the bolt 20 cm past the limit
             self.sim.model._model.jnt_solimp[jid] = [0.99, 0.999, 0.001, 0.5, 2.0]
             # The 1 g bolt's hinge inertia (~2e-8) made MuJoCo's equality softness (scaled by dof invweight) huge: the thread
@@ -658,9 +714,9 @@ class BoltScrewdrivingDisassembly(ManipulationEnv):
         self._hold_steps = 0
         nut_q = []  # (slide m, rotate rad) per nut
         for nut in self.nuts:
-            slide = {2: np.random.uniform(0.004, 0.010), 3: np.random.uniform(0.012, 0.025)}.get(stage, 0.0)
+            slide = {2: np.random.uniform(0.004, 0.010), 3: np.random.uniform(0.012, 0.025)}.get(stage, 0.0) * self.size_scale
             # 0.012 m <-> one turn, same ratio staged_rewards uses
-            nut_q.append((slide, -slide / 0.012 * 2 * np.pi))
+            nut_q.append((slide, -slide / self.pitch * 2 * np.pi))
             self.sim.data.set_joint_qpos(nut.joints[0], nut_q[-1][0])
             self.sim.data.set_joint_qpos(nut.joints[1], nut_q[-1][1])
         self.sim.forward()  # handle site must reflect the new joint values before the IK grasp below

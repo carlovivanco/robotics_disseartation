@@ -15,6 +15,8 @@ sys.path.insert(0, os.path.dirname(__file__))
 import robosuite.utils.transform_utils as TU
 
 POS_STEP, ROT_STEP = 0.025, 0.012
+REMOVE_SLIDE = float(os.environ.get("REMOVE_SLIDE", "0.012"))  # same switch as train_bc_rl: how far up the bolt must go
+LIFT_SLIDE = float(os.environ.get("LIFT_SLIDE", "0"))  # > REMOVE_SLIDE: after the thread, pull the bolt up out of the hole while holding it
 Q_HIGH = 2.4          # joint 7 at which a turn ends (limit is 2.897)
 Q_CLOSE = 1.6         # below this the wrist is "low": re-close once aligned (return from Q_HIGH takes ~pi/2, ending near 0.8)
 NEAR_XY, NEAR_Z = 0.010, 0.012
@@ -49,8 +51,14 @@ def expert_action(fe, o):
     err = handle - eef
     slide, prog = fe._joints()  # prog = clockwise turn, rad
     a = np.zeros(7, np.float32)
-    if slide >= 0.0125 and prog >= 2 * np.pi + 0.35:  # done (margin over the env's 12 mm / 2*pi so it holds 20 steps): stay put
-        a[6] = 1.0
+    REMOVE_SLIDE, LIFT_SLIDE, pitch = env.removal_slide, env.lift_slide, env.pitch  # per episode (bolt size)
+    lifting = LIFT_SLIDE > REMOVE_SLIDE
+    # lift variant: start pulling while the gripper is still closed on the handle, just before the env drops the thread (at REMOVE - 0.5 mm):
+    # releasing the thread with the gripper open drops the bolt back into the hole
+    if (lifting and slide >= REMOVE_SLIDE - 0.001) or (not lifting and slide >= REMOVE_SLIDE + 0.0005 and prog >= REMOVE_SLIDE / pitch * 2 * np.pi + 0.35):
+        a[6] = 1.0  # done / lifting: stay closed
+        if lifting and slide < LIFT_SLIDE + 0.003:
+            a[2] = 0.6  # up, gripper closed on the handle
         return a
     e = _wrap(_hand_yaw(o[38:42]) - _bolt_yaw(o[60:64]))  # pad misalignment with the handle faces
     near = np.linalg.norm(err[:2]) < NEAR_XY and abs(err[2]) < NEAR_Z
@@ -103,6 +111,6 @@ def rollout(stage, max_steps=2000, seed=None):
 if __name__ == "__main__":
     n = int(sys.argv[1]) if len(sys.argv) > 1 else 3
     for stage in (0, 1, 2):
-        rs = [rollout(stage) for _ in range(n)]
+        rs = [rollout(stage, int(os.environ.get("EXPERT_STEPS", "2000"))) for _ in range(n)]
         print(f"stage {stage}: success {np.mean([r['success'] for r in rs]):.2f} steps {np.mean([r['steps'] for r in rs]):.0f} "
               f"progress {np.mean([r['progress'] for r in rs]):.2f} rad slide {np.mean([r['slide'] for r in rs])*1000:.1f} mm", flush=True)

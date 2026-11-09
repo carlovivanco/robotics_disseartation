@@ -1,0 +1,24 @@
+#!/bin/bash
+# DAgger pipeline for the bolt task (example instance; the generic skeleton is assets/pipeline.sh.template). Copy to $RUNS/daggerN/pipeline.sh, edit the variant block, run:
+#   systemd-inhibit --what=sleep --who=dagger --why=training nohup bash $RUNS/daggerN/pipeline.sh > $RUNS/daggerN/out.log 2>&1 &
+# Do not edit robosuite/ or scripts/ while it runs (workers re-import them).
+N=daggerN
+REPO=${REPO:-$HOME/Desktop/Robotics/Thesis/robotics_disseartation}; RUNS=${RUNS:-$HOME/runs}   # the thesis repo and where runs/data live
+cd "$REPO"
+source ~/miniconda3/etc/profile.d/conda.sh; conda activate mujoco_franka
+mkdir -p $RUNS/$N
+export PROVENANCE_ENV_REGEX='^(REMOVE_SLIDE|LIFT_SLIDE|BOLT_|EXPERT_|MUJOCO_|CUDA_)'  # the variant switches of this task
+bash "$REPO/.claude/skills/robot-expert-builder/scripts/record_provenance.sh" $RUNS/$N "seed=1" "pilot=${PILOT:-0}"
+# PILOT=1 runs everything tiny to prove the pipeline end to end before the long run
+if [ "${PILOT:-0}" = 1 ]; then COUNTS="4 4 4 2 2"; ITERS=1; EPS=12; HEVAL=4; else COUNTS="80 80 80 40 40"; ITERS=8; EPS=90; HEVAL=12; fi
+# --- variant ---
+export MUJOCO_GL_WANTED=egl BOLT_XY_RANGE=0.10 REMOVE_SLIDE=0.030 LIFT_SLIDE=0.08 BOLT_SIZES=5
+# ---------------
+timeout 3000 python scripts/gen_expert_demos.py --mode all --counts $COUNTS --min-success 0.5 --horizon 5000 --workers 14 --seed 1 \
+  --out $RUNS/data/demo_expert_$N.hdf5 > $RUNS/$N/gen.log 2>&1
+# only data that matches the variant (see SKILL.md step 3); add filter_old_demos.py here if reusing older demos
+python -u scripts/dagger.py --demos $RUNS/data/demo_clean.hdf5 $RUNS/data/demo_expert_$N.hdf5 \
+  --out $RUNS/$N --iters $ITERS --eps $EPS --epochs0 25 --horizon 5000 --workers 14 --probs 0.55 0.25 0.2 0 --pose-noise 0.006 > $RUNS/$N/dagger.log 2>&1
+python scripts/eval_noisy_pose.py --ckpt $RUNS/$N/final.pt --stages 0 1 2 --sigmas 0 5 --episodes $HEVAL --horizon 5000 --first-success \
+  2>&1 | grep -v "UserWarning\|warnings.warn" > $RUNS/$N/eval.txt
+echo finished >> $RUNS/$N/eval.txt

@@ -27,6 +27,9 @@ from stable_baselines3.common.vec_env import SubprocVecEnv
 os.environ["MUJOCO_GL"] = os.environ.get("MUJOCO_GL_WANTED", "egl")
 binding_utils._MUJOCO_GL = os.environ["MUJOCO_GL"]
 
+REMOVE_SLIDE = float(os.environ.get("REMOVE_SLIDE", "0.012"))  # 0.030: unscrew the bolt out of the hole (2.5 turns) instead of one turn
+LIFT_SLIDE = float(os.environ.get("LIFT_SLIDE", "0"))  # 0.08: after the thread, lift the bolt 8 cm out of the hole (see the env's lift_slide)
+BOLT_SIZES = tuple(float(x) for x in os.environ.get("BOLT_SIZES", "5").split(","))  # e.g. 4,5,6,8: metric sizes (mm) drawn per episode
 BOLT_XY_RANGE = float(os.environ.get("BOLT_XY_RANGE", "0.06"))  # m, half-width of the random bolt location (0 = the old fixed spot)
 DEMOS = os.path.expanduser("~/runs/data/demo_clean.hdf5")  # idle frames mostly removed (scripts/clean_demos in runs/demo_audit)
 BC_WEIGHTS = os.path.expanduser("~/runs/data/bc_clean.pt")
@@ -55,7 +58,7 @@ class FlatEnv(gym.Env):
             robots="Panda", gripper_types="default", env_configuration="opposed", controller_configs=controller_cfg(),
             has_renderer=render, renderer="mjviewer", has_offscreen_renderer=offscreen, control_freq=20, horizon=horizon, use_object_obs=True,
             use_camera_obs=False, reward_shaping=True, single_object_mode=2, nut_type="m5",
-            init_mode="mixed", init_probs=tuple(probs), bolt_xy_range=BOLT_XY_RANGE)
+            init_mode="mixed", init_probs=tuple(probs), bolt_xy_range=BOLT_XY_RANGE, removal_slide=REMOVE_SLIDE, lift_slide=LIFT_SLIDE, bolt_sizes=BOLT_SIZES)
         self.observation_space = gym.spaces.Box(-np.inf, np.inf, (OBS_DIM,), np.float32)
         self.action_space = gym.spaces.Box(-1.0, 1.0, (ACT_DIM,), np.float32)
         self.handle = [g for g in self.env.nuts[0].contact_geoms if "handle_geom" in g]
@@ -90,9 +93,9 @@ class FlatEnv(gym.Env):
 class Actor(nn.Module):
     """BC network + de-normalisation; output is the env action in [-1, 1] (straight-through clamp)."""
 
-    def __init__(self, am, as_):
+    def __init__(self, am, as_, in_dim=OBS_DIM):  # in_dim = 129 for policies that also get the pad/handle misalignment (feat)
         super().__init__()
-        self.net = nn.Sequential(nn.Linear(OBS_DIM, H1), nn.LayerNorm(H1), nn.ReLU(), nn.Dropout(0.0),
+        self.net = nn.Sequential(nn.Linear(in_dim, H1), nn.LayerNorm(H1), nn.ReLU(), nn.Dropout(0.0),
                                  nn.Linear(H1, H2), nn.LayerNorm(H2), nn.ReLU(), nn.Dropout(0.0), nn.Linear(H2, ACT_DIM))
         self.register_buffer("am", torch.as_tensor(am, dtype=torch.float32))
         self.register_buffer("as_", torch.as_tensor(as_, dtype=torch.float32))
@@ -132,7 +135,24 @@ def pack(actor, am, as_, om, os_, critic=None, critic_t=None, step=0):
 NOISY = list(range(28, 35)) + list(range(91, 98))  # joint_acc (+ its copy in proprio): numeric-derivative noise, ~4 rad/s^2 at reset vs ~0 in demos
 
 
+def align_err(o):
+    """Misalignment (rad, wrapped to +-pi/4) between the hand's finger axis and the square handle faces, from the observation alone
+    (same quantity as ratchet_expert's e). The ratchet expert re-closes the gripper when |e| < 0.1: with only the raw quaternions the MLP
+    could not hit that window and overshot the alignments (-> stalled with the wrist at q7 ~ -2 and a ~ 0)."""
+    x, y, z, w = (o[..., 38 + i] for i in range(4))
+    hand = np.arctan2(1 - 2 * (x * x + z * z), 2 * (x * y - z * w))
+    x, y, z, w = (o[..., 60 + i] for i in range(4))
+    bolt = np.arctan2(2 * (x * y + z * w), 1 - 2 * (y * y + z * z))
+    return (hand - bolt + np.pi / 4) % (np.pi / 2) - np.pi / 4
+
+
+def feat(o):
+    return np.concatenate([o, align_err(o)[..., None]], -1).astype(np.float32)
+
+
 def norm(o, om, os_):
+    if len(om) == o.shape[-1] + 1:  # policy trained with the extra feature
+        o = feat(o)
     z = np.clip((o - om) / np.maximum(os_, 1e-2), -5, 5).astype(np.float32)  # std floor: near-constant dims must not blow up
     z[..., NOISY] = 0.0
     return z
@@ -241,7 +261,7 @@ def train(a):
 def evaluate(a):
     ck = torch.load(a.ckpt, map_location="cpu", weights_only=True)
     om, os_ = ck["om"].numpy(), ck["os"].numpy()
-    actor = Actor(ck["am"], ck["as_"]).to(DEV)
+    actor = Actor(ck["am"], ck["as_"], in_dim=len(ck["om"])).to(DEV)
     actor.load_state_dict(ck["actor"])
     for stage in range(4):
         env = FlatEnv([float(i == stage) for i in range(4)], a.horizon)

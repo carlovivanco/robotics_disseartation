@@ -1,0 +1,23 @@
+#!/bin/bash
+# Generic expert -> demos -> DAgger -> evaluation pipeline skeleton. Copy to <RUNS>/<run>/pipeline.sh and fill the marked commands.
+# A worked instance: examples/bolt-unscrewing/pipeline.sh.template. Run detached and prevent suspend:
+#   systemd-inhibit --what=sleep --who=run --why=training nohup bash <RUNS>/<run>/pipeline.sh > <RUNS>/<run>/out.log 2>&1 &
+# Do not edit the environment or training scripts while it runs (workers re-import them): work in a copy.
+set -u
+RUN=${RUN:?name of this run}; RUNS=${RUNS:-$HOME/runs}; REPO=${REPO:?path of the project repo}; SKILL=${SKILL:-$REPO/.claude/skills/robot-expert-builder}
+cd "$REPO"
+# source your environment here (conda activate <env>, source /opt/ros/<distro>/setup.bash, ...)
+mkdir -p "$RUNS/$RUN"
+bash "$SKILL/scripts/record_provenance.sh" "$RUNS/$RUN" "seed=${SEED:-1}" "pilot=${PILOT:-0}"
+# PILOT=1: run everything tiny to prove the pipeline end to end before the long run
+if [ "${PILOT:-0}" = 1 ]; then COUNT=8; ITERS=1; EPS=12; HEVAL=4; else COUNT=${COUNT:-300}; ITERS=${ITERS:-8}; EPS=${EPS:-90}; HEVAL=${HEVAL:-12}; fi
+export TASK_VARIANT_VARS_HERE=   # variant switches the env/expert read (sizes, targets, horizons ...)
+
+# 1. demos from the verified expert; the generator must keep only successful episodes AND exit non-zero if the success fraction is too low
+FILL_GENERATE_DEMOS --count "$COUNT" --min-success 0.5 --out "$RUNS/data/demo_$RUN.hdf5"   > "$RUNS/$RUN/gen.log" 2>&1 || { echo "demo generation failed or too many expert failures"; exit 1; }
+# 2. behaviour cloning + DAgger (beta schedule, pure-learner success logged per start stage each iteration)
+FILL_DAGGER --demos "$RUNS/data/demo_$RUN.hdf5" --iters "$ITERS" --eps "$EPS" --out "$RUNS/$RUN" > "$RUNS/$RUN/dagger.log" 2>&1 || exit 1
+# 3. evaluation: held-out starts, every stage, noise sweep, first-success scoring
+FILL_EVAL --ckpt "$RUNS/$RUN/final.pt" --episodes "$HEVAL" --first-success > "$RUNS/$RUN/eval.txt" 2>&1
+echo finished >> "$RUNS/$RUN/eval.txt"
+# 4. write the report from assets/report.md.template

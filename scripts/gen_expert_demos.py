@@ -78,6 +78,7 @@ def main():
     p.add_argument("--horizon", type=int, default=3000)
     p.add_argument("--workers", type=int, default=12)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--min-success", type=float, default=0.0, help="exit with an error if any mode keeps a smaller fraction of its episodes (the expert is broken or the horizon too short; a biased set is worse than none)")
     p.add_argument("--out", default=os.path.expanduser("~/runs/data/demo_expert.hdf5"))
     a = p.parse_args()
     jobs = []
@@ -101,6 +102,9 @@ def main():
             if (k + 1) % 20 == 0:
                 print(f"{k+1}/{len(jobs)} episodes, kept {kept}, {frames} frames, {time.time()-t0:.0f}s", flush=True)
     print(f"done: kept {kept} of {tot}, {frames} frames -> {a.out}", flush=True)
+    low = {m: f"{kept.get(m, 0)}/{n}" for m, n in tot.items() if kept.get(m, 0) < a.min_success * n}
+    if low:
+        sys.exit(f"ERROR: success fraction below {a.min_success} for {low}: the data is biased toward easy starts; fix the expert/horizon before using it")
 
 
 if __name__ == "__main__":

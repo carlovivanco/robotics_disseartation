@@ -28,7 +28,7 @@ a = p.parse_args()
 
 ck = torch.load(os.path.expanduser(a.ckpt), map_location="cpu", weights_only=True)
 om, os_ = ck["om"].numpy(), ck["os"].numpy()
-actor = T.Actor(ck["am"], ck["as_"]).to(T.DEV)
+actor = T.Actor(ck["am"], ck["as_"], in_dim=len(ck["om"])).to(T.DEV)
 actor.load_state_dict(ck["actor"]); actor.eval()
 fe = T.FlatEnv([float(i == a.stage) for i in range(4)], a.horizon, render=a.video is None, offscreen=a.video is not None)
 frames = []

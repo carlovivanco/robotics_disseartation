@@ -1,0 +1,78 @@
+<?xml version="1.0"?>
+<!-- Demo world: ground, table, light and the RGB-D camera that sim.py's cam_to_world() assumes.
+     Camera pose = Panda.T / Panda.R in panda_class.py: xyz (0.5, 0, 0.85), rpy (0, 0.7, pi).
+     fx = 554.256 at 640x480 -> hfov 1.0472 rad. The robot base is spawned at x = -0.35 by the launch file.
+     Tools (hammer, screwdriver, wrench, pliers) are simple box models; model names are the lower-case YOLO class names. -->
+<sdf version="1.9">
+  <world name="demo">
+    <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+    <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
+    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+
+    <light type="directional" name="sun">
+      <pose>0 0 5 0 0 0</pose>
+      <cast_shadows>true</cast_shadows>
+      <direction>-0.5 0.1 -0.9</direction>
+    </light>
+
+    <model name="ground">
+      <static>true</static>
+      <link name="link">
+        <collision name="c"><geometry><plane><normal>0 0 1</normal><size>10 10</size></plane></geometry></collision>
+        <visual name="v"><geometry><plane><normal>0 0 1</normal><size>10 10</size></plane></geometry>
+          <material><ambient>0.7 0.7 0.7 1</ambient><diffuse>0.7 0.7 0.7 1</diffuse></material></visual>
+      </link>
+    </model>
+
+
+    <!-- Frame: MuJoCo world shifted by +0.21 in x (robot base at x=-0.35, z=0.912 like robosuite). Table top z=0.82. -->
+    <model name="table">
+      <static>true</static>
+      <pose>0.1 0 0.41 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><box><size>0.8 1.2 0.82</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>0.8 1.2 0.82</size></box></geometry>
+          <material><ambient>0.45 0.3 0.2 1</ambient><diffuse>0.45 0.3 0.2 1</diffuse></material></visual>
+      </link>
+    </model>
+    <!-- M5 bolt: hinge about z at the hole (base + [0.69, 0.10, -0.062] -> gz world (0.34, 0.10, 0.85)).
+         Only the rotation is simulated; policy_node derives the slide from it (12 mm/turn). Handle size is a GUESS: match the robosuite asset. -->
+    <model name="bolt">
+      <pose>0.34 0.10 0.85 0 0 0</pose>
+      <link name="base"><pose>0 0 -0.03 0 0 0</pose>
+        <inertial><mass>5</mass><inertia><ixx>1</ixx><iyy>1</iyy><izz>1</izz></inertia></inertial></link>
+      <link name="head"><pose>0 0 0.02 0 0 0</pose>
+        <inertial><mass>0.05</mass><inertia><ixx>1e-5</ixx><iyy>1e-5</iyy><izz>1e-5</izz></inertia></inertial>
+        <collision name="shank"><geometry><cylinder><radius>0.0025</radius><length>0.04</length></cylinder></geometry></collision>
+        <collision name="handle"><pose>0 0 0.025 0 0 0</pose><geometry><box><size>0.012 0.045 0.012</size></box></geometry>
+          <surface><friction><ode><mu>1.5</mu><mu2>1.5</mu2></ode></friction></surface></collision>
+        <visual name="v"><pose>0 0 0.025 0 0 0</pose><geometry><box><size>0.012 0.045 0.012</size></box></geometry>
+          <material><ambient>0.7 0.7 0.75 1</ambient><diffuse>0.7 0.7 0.75 1</diffuse></material></visual>
+      </link>
+      <joint name="world_fix" type="fixed"><parent>world</parent><child>base</child></joint>
+      <joint name="bolt_hinge" type="revolute"><parent>base</parent><child>head</child>
+        <axis><xyz>0 0 1</xyz><limit><lower>-1e9</lower><upper>1e9</upper></limit><dynamics><damping>0.002</damping><friction>0.0005</friction></dynamics></axis></joint>
+      <plugin filename="gz-sim-joint-state-publisher-system" name="gz::sim::systems::JointStatePublisher"><topic>/bolt/joint_states_gz</topic></plugin>
+    </model>
+
+    <model name="camera">
+      <static>true</static>
+      <pose>0.5 0 0.85 0 0.7 3.14159265</pose>
+      <link name="link">
+        <sensor name="rgbd" type="rgbd_camera">
+          <topic>camera</topic>
+          <update_rate>30</update_rate>
+          <always_on>true</always_on>
+          <camera>
+            <horizontal_fov>1.0472</horizontal_fov>
+            <image><width>640</width><height>480</height></image>
+            <clip><near>0.1</near><far>10</far></clip>
+          </camera>
+        </sensor>
+      </link>
+    </model>
+  </world>
+</sdf>

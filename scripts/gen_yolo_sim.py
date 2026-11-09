@@ -35,6 +35,8 @@ def main():
     p.add_argument("--every", type=int, default=25)
     p.add_argument("--steps", type=int, default=500)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--size-classes", action="store_true", help="label class = bolt size (M4,M5,M6,M8 -> 0..3) instead of a single Bolt class")
+    p.add_argument("--tag", default="", help="file-name prefix, so several generators (one per BOLT_SIZES value) can share one --out")
     a = p.parse_args()
     out = os.path.expanduser(a.out)
     for s in ("train", "val"):
@@ -48,6 +50,7 @@ def main():
         split = "val" if ep % 7 == 6 else "train"
         o, _ = fe.reset()
         env, sim = fe.env, fe.env.sim
+        cls = [4, 5, 6, 8].index(int(round(env.bolt_d))) if a.size_classes else 0
         m = sim.model
         bid = env.obj_body_id[env.nuts[0].name]
         gids = [g for g in range(m.ngeom) if m.geom_bodyid[g] == bid and m.geom_group[g] == 1]  # visual geoms
@@ -74,16 +77,19 @@ def main():
                     poly = polygon(mask)
                     if poly is None:
                         continue
-                    name = f"{ep:03d}_{t:04d}_{cam[:5]}"
+                    name = f"{a.tag}{ep:03d}_{t:04d}_{cam[:5]}"
                     cv2.imwrite(f"{out}/images/{split}/{name}.jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 95])
                     pts = " ".join(f"{x / W:.5f} {y / H:.5f}" for x, y in poly)
-                    open(f"{out}/labels/{split}/{name}.txt", "w").write(f"0 {pts}\n")
+                    open(f"{out}/labels/{split}/{name}.txt", "w").write(f"{cls} {pts}\n")
                     n[split] += 1
                 for cam in CAMS:
                     m.cam_fovy[cid[cam]], m.cam_pos[cid[cam]], m.cam_quat[cid[cam]] = base[cam]
             o, *_ = fe.step(expert_action(fe, o))
         print(f"episode {ep} {split}: {n}", flush=True)
-    open(f"{out}/data.yaml", "w").write(f"path: {out}\ntrain: images/train\nval: images/val\nnc: 3\nnames: ['Bolt', 'Nut', 'washer']\n")
+    if a.size_classes:
+        open(f"{out}/data.yaml", "w").write(f"path: {out}\ntrain: images/train\nval: images/val\nnc: 4\nnames: ['M4', 'M5', 'M6', 'M8']\n")
+    else:
+        open(f"{out}/data.yaml", "w").write(f"path: {out}\ntrain: images/train\nval: images/val\nnc: 3\nnames: ['Bolt', 'Nut', 'washer']\n")
 
 
 if __name__ == "__main__":

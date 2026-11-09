@@ -1,0 +1,22 @@
+# Run report: <task> / <run name>
+
+**Evidence ceiling:** <the strongest claim the evidence below supports, e.g. "state-based policy succeeds in MuJoCo for M4-M8 on held-out initial conditions"; say what it does NOT show: other simulators, vision in the loop, real robot>
+
+## Provenance
+commit / local changes / versions / seeds / env vars: see `<run_dir>/provenance.txt`
+
+## Results (status per check)
+| Check | Status | Evidence (numbers, n, criterion, artifact path) |
+|---|---|---|
+| Environment ready | PASS / PARTIAL / FAIL / OUT OF SCOPE | |
+| Expert verified over the init distribution | | success k/n, steps to success |
+| Demos generated (kept/total per mode) | | |
+| DAgger pure-learner success per iteration | | |
+| Final evaluation (first-success, held-out, noise sweep) | | |
+| Vision in the loop | | |
+| Other simulator (sim-to-sim) | | |
+
+PASS = checked and met the stated bar. PARTIAL = ran but with a known defect or lower n. FAIL = ran and did not meet it. OUT OF SCOPE = deliberately not checked (say why). Something that was written but never run is NOT a PASS: list it as OUT OF SCOPE or UNTESTED.
+
+## Known gaps and risks
+-

@@ -29,7 +29,7 @@ def _worker(job):
     torch.set_num_threads(1)
     if "fe" not in _W:
         _W["fe"] = T.FlatEnv(probs, horizon)
-        _W["net"] = T.Actor(np.zeros(7), np.ones(7))
+        _W["net"] = T.Actor(np.zeros(7), np.ones(7), in_dim=len(sd["_om"]))
     fe, net = _W["fe"], _W["net"]
     net.load_state_dict({k: torch.tensor(v) for k, v in sd.items() if not k.startswith("_")})
     om, os_ = sd["_om"], sd["_os"]
@@ -87,13 +87,15 @@ def main():
     import train_bc_rl as T
     os.makedirs(a.out, exist_ok=True)
     O, A = load(a.demos)
-    om, os_, am, as_ = O.mean(0), O.std(0) + 1e-8, A.mean(0), A.std(0) + 1e-8
+    F = T.feat(O)  # + misalignment feature (129-D policy input)
+    om, os_, am, as_ = F.mean(0), F.std(0) + 1e-8, A.mean(0), A.std(0) + 1e-8
+    del F
     print(f"initial data: {len(O)} frames", flush=True)
-    S = [torch.tensor(T.norm(O, om, os_), device=T.DEV)]
+    S = [torch.tensor(T.norm(O, om, os_), device=T.DEV, dtype=torch.float16)]  # fp16: 5M frames do not fit in 6 GB as fp32 (+ the cat copy)
     Y = [torch.tensor((A - am) / as_, dtype=torch.float32, device=T.DEV)]
-    net = T.Actor(am, as_).to(T.DEV)
+    net = T.Actor(am, as_, in_dim=len(om)).to(T.DEV)
 
-    aug = torch.zeros(O.shape[1], device=T.DEV); aug[57:60] = torch.tensor(a.pose_noise / os_[57:60], dtype=torch.float32, device=T.DEV) / 2
+    aug = torch.zeros(len(om), device=T.DEV); aug[57:60] = torch.tensor(a.pose_noise / os_[57:60], dtype=torch.float32, device=T.DEV) / 2
 
     def fit(epochs, lr):
         s, y = torch.cat(S), torch.cat(Y)
@@ -103,7 +105,8 @@ def main():
             net.train(); perm = torch.randperm(len(s), device=T.DEV); tot = 0.0
             for i in range(0, len(perm), 512):
                 j = perm[i:i + 512]
-                loss = torch.nn.functional.smooth_l1_loss(net.net(s[j] + aug * torch.randn_like(s[j])), y[j])
+                sj = s[j].float()
+                loss = torch.nn.functional.smooth_l1_loss(net.net(sj + aug * torch.randn_like(sj)), y[j])
                 opt.zero_grad(); loss.backward(); opt.step(); tot += loss.item() * len(j)
             sched.step()
         net.eval()
@@ -128,7 +131,7 @@ def main():
             stats = {}
             for stage, b, ok, best, O2, A2 in res:
                 new_obs.append(O2); new_act.append(A2)
-                S.append(torch.tensor(T.norm(O2, om, os_), device=T.DEV)); Y.append(torch.tensor((A2 - am) / as_, dtype=torch.float32, device=T.DEV))
+                S.append(torch.tensor(T.norm(O2, om, os_), device=T.DEV, dtype=torch.float16)); Y.append(torch.tensor((A2 - am) / as_, dtype=torch.float32, device=T.DEV))
                 if b == 0.0:
                     stats.setdefault(stage, []).append((ok, best))
             frames = sum(len(x[4]) for x in res)
