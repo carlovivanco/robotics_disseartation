@@ -6,6 +6,7 @@ pyproject.toml
 setup.py
 robosuite/__init__.py
 robosuite/macros.py
+robosuite/macros_private.py
 robosuite.egg-info/PKG-INFO
 robosuite.egg-info/SOURCES.txt
 robosuite.egg-info/dependency_links.txt
@@ -82,10 +83,17 @@ robosuite/environments/__init__.py
 robosuite/environments/base.py
 robosuite/environments/robot_env.py
 robosuite/environments/manipulation/__init__.py
+robosuite/environments/manipulation/bolt_assembly.py
+robosuite/environments/manipulation/bolt_assembly2.py
+robosuite/environments/manipulation/bolt_disassembly.py
+robosuite/environments/manipulation/bolt_disassembly2.py
+robosuite/environments/manipulation/bolt_screwdriving.py
+robosuite/environments/manipulation/bolt_screwdriving_dissassembly.py
 robosuite/environments/manipulation/door.py
 robosuite/environments/manipulation/lift.py
 robosuite/environments/manipulation/manipulation_env.py
 robosuite/environments/manipulation/nut_assembly.py
+robosuite/environments/manipulation/nut_desassembly.py
 robosuite/environments/manipulation/pick_place.py
 robosuite/environments/manipulation/stack.py
 robosuite/environments/manipulation/tool_hang.py
@@ -103,6 +111,7 @@ robosuite/models/arenas/arena.py
 robosuite/models/arenas/bins_arena.py
 robosuite/models/arenas/empty_arena.py
 robosuite/models/arenas/multi_table_arena.py
+robosuite/models/arenas/nuts_arena.py
 robosuite/models/arenas/pegs_arena.py
 robosuite/models/arenas/table_arena.py
 robosuite/models/arenas/wipe_arena.py
@@ -110,6 +119,7 @@ robosuite/models/assets/base.xml
 robosuite/models/assets/arenas/bins_arena.xml
 robosuite/models/assets/arenas/empty_arena.xml
 robosuite/models/assets/arenas/multi_table_arena.xml
+robosuite/models/assets/arenas/nuts_arena.xml
 robosuite/models/assets/arenas/pegs_arena.xml
 robosuite/models/assets/arenas/table_arena.xml
 robosuite/models/assets/bases/floating_legged_base.xml
@@ -458,11 +468,16 @@ robosuite/models/assets/objects/cereal.xml
 robosuite/models/assets/objects/door.xml
 robosuite/models/assets/objects/door_lock.xml
 robosuite/models/assets/objects/lemon.xml
+robosuite/models/assets/objects/m5_bolt.xml
+robosuite/models/assets/objects/m5_bolt_rotate.xml
+robosuite/models/assets/objects/m5_nut.xml
 robosuite/models/assets/objects/milk-visual.xml
 robosuite/models/assets/objects/milk.xml
 robosuite/models/assets/objects/plate-with-hole.xml
 robosuite/models/assets/objects/round-nut.xml
 robosuite/models/assets/objects/square-nut.xml
+robosuite/models/assets/objects/meshes/bolt1.obj
+robosuite/models/assets/objects/meshes/bolt1.stl
 robosuite/models/assets/objects/meshes/bottle.msh
 robosuite/models/assets/objects/meshes/bottle.mtl
 robosuite/models/assets/objects/meshes/bottle.obj
@@ -490,10 +505,17 @@ robosuite/models/assets/objects/meshes/lemon.msh
 robosuite/models/assets/objects/meshes/lemon.mtl
 robosuite/models/assets/objects/meshes/lemon.obj
 robosuite/models/assets/objects/meshes/lemon.stl
+robosuite/models/assets/objects/meshes/m5-nut-105 (1).stl
+robosuite/models/assets/objects/meshes/m5-nut-105.obj
+robosuite/models/assets/objects/meshes/m5-nut-105.stl
+robosuite/models/assets/objects/meshes/m5_bolt.obj
+robosuite/models/assets/objects/meshes/m5_bolt.stl
+robosuite/models/assets/objects/meshes/m5_nut.stl
 robosuite/models/assets/objects/meshes/milk.msh
 robosuite/models/assets/objects/meshes/milk.mtl
 robosuite/models/assets/objects/meshes/milk.obj
 robosuite/models/assets/objects/meshes/milk.stl
+robosuite/models/assets/objects/meshes/nut1.stl
 robosuite/models/assets/objects/meshes/sphere8.obj
 robosuite/models/assets/robots/baxter/robot.xml
 robosuite/models/assets/robots/baxter/obj_meshes/head/H0.mtl
